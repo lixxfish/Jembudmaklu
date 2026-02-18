@@ -1,0 +1,143 @@
+name: Build Any APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        required: true
+        description: "Release tag tempat zip disimpan"
+      asset_name:
+        required: true
+        description: "Nama asset zip di release"
+      build_mode:
+        required: true
+        description: "debug atau release"
+        default: "debug"
+      job_id:
+        required: true
+        description: "Job id (buat nama artifact)"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Download ZIP from Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release_tag }}
+          ASSET: ${{ github.event.inputs.asset_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          echo "Repo: $REPO"
+          echo "Tag: $TAG"
+          echo "Asset: $ASSET"
+
+          API="https://api.github.com/repos/$REPO/releases/tags/$TAG"
+          JSON=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$API")
+
+          URL=$(echo "$JSON" | jq -r --arg ASSET "$ASSET" '.assets[] | select(.name==$ASSET) | .url')
+          if [ -z "$URL" ] || [ "$URL" = "null" ]; then
+            echo "❌ Asset tidak ditemukan di release."
+            exit 1
+          fi
+
+          mkdir -p work
+          curl -L \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/octet-stream" \
+            "$URL" -o work/project.zip
+
+      - name: Unzip
+        run: |
+          set -e
+          cd work
+          unzip -q project.zip -d project
+          ls -la project
+
+      # --- Flutter detect + build ---
+      - name: Setup Flutter (if needed)
+        if: ${{ hashFiles('work/project/pubspec.yaml') != '' }}
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Flutter Build APK
+        if: ${{ hashFiles('work/project/pubspec.yaml') != '' }}
+        env:
+          MODE: ${{ github.event.inputs.build_mode }}
+        run: |
+          set -e
+          cd work/project
+          flutter --version
+          flutter pub get
+
+          if [ "$MODE" = "release" ]; then
+            flutter build apk --release
+          else
+            flutter build apk --debug
+          fi
+
+      # --- Android Gradle detect + build ---
+      - name: Gradle Build (Android) - auto
+        if: ${{ hashFiles('work/project/pubspec.yaml') == '' }}
+        env:
+          MODE: ${{ github.event.inputs.build_mode }}
+        run: |
+          set -e
+          cd work/project
+
+          # cari gradlew
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+          elif [ -f "./android/gradlew" ]; then
+            cd android
+            chmod +x ./gradlew
+          else
+            echo "❌ gradlew tidak ditemukan. Pastikan project Android pakai Gradle Wrapper."
+            exit 1
+          fi
+
+          # kalau masuk folder android
+          if [ -f "./gradlew" ] && [ -d "./app" ] && [ -f "./settings.gradle" -o -f "./settings.gradle.kts" ]; then
+            ROOT="."
+          else
+            ROOT="."
+          fi
+
+          if [ "$MODE" = "release" ]; then
+            ./gradlew :app:assembleRelease --no-daemon
+          else
+            ./gradlew :app:assembleDebug --no-daemon
+          fi
+
+      - name: Collect APK
+        env:
+          JOB: ${{ github.event.inputs.job_id }}
+        run: |
+          set -e
+          mkdir -p out
+
+          APK=$(find work/project -type f -name "*.apk" | head -n 1)
+          if [ -z "$APK" ]; then
+            APK=$(find work/project/android -type f -name "*.apk" | head -n 1 || true)
+          fi
+
+          if [ -z "$APK" ]; then
+            echo "❌ APK tidak ketemu."
+            echo "Cari output:"
+            find work/project -maxdepth 6 -type d | head -n 200
+            exit 1
+          fi
+
+          cp "$APK" "out/${JOB}.apk"
+          echo "✅ APK: out/${JOB}.apk"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ github.event.inputs.job_id }}
+          path: out/${{ github.event.inputs.job_id }}.apk
